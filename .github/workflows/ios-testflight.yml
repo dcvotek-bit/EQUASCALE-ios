@@ -1,0 +1,152 @@
+# iPhone sürümü: Unity'nin Windows'ta oluşturduğu Xcode projesini GitHub'ın ücretsiz Mac makinesinde derler,
+# imzalar ve TestFlight'a (App Store Connect) yükler. Mac ya da ücretli bulut derleme gerekmez.
+#
+# Nasıl tetiklenir: Tools/ios-gonder.ps1 Xcode projesini herkese açık derleme deposunun (EQUASCALE-ios) "ios-build" dalına gönderir.
+# Gerekli depo sırları (Settings → Secrets and variables → Actions):
+#   ASC_KEY_ID      App Store Connect API anahtar kimliği (ör. ABC123DEFG)
+#   ASC_ISSUER_ID   Issuer ID (UUID)
+#   ASC_KEY_P8      İndirilen AuthKey_XXXX.p8 dosyasının içeriği (BEGIN/END satırları dahil)
+#   APPLE_TEAM_ID   Apple Developer ekip kimliği (10 karakter)
+# Ücretsiz kota: özel depoda ayda 2000 dakika; Mac dakikaları 10 kat sayılır (≈200 Mac dakikası, ayda 8-10 derleme).
+
+name: iOS → TestFlight
+
+on:
+  push:
+    branches: [ios-build]
+  workflow_dispatch:
+
+jobs:
+  testflight:
+    runs-on: macos-26-intel   # arm64 havuzu dolunca iş hiç başlamıyordu (22.12.2026)
+    timeout-minutes: 150
+    env:
+      KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parçaları birleştir, çalıştırma izinleri
+        working-directory: ios
+        run: |
+          if [ -f _split.txt ]; then
+            while IFS= read -r f || [ -n "$f" ]; do
+              f="${f%$'\r'}"; [ -z "$f" ] && continue
+              cat "$f".part* > "$f" && rm -f "$f".part*
+              echo "Birleştirildi: $f ($(du -h "$f" | cut -f1))"
+            done < _split.txt
+          fi
+          chmod +x *.sh 2>/dev/null || true
+          chmod -R +x Il2CppOutputProject/IL2CPP/build 2>/dev/null || true
+          chmod +x usymtool usymtoolarm64 2>/dev/null || true   # Unity 6.6 sembol aracı (Process symbols adımı)
+
+      - name: Xcode
+        run: xcodebuild -version
+
+      - name: API anahtarı
+        env:
+          KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          mkdir -p "$HOME/private_keys"
+          printf '%s\n' "$KEY_P8" > "$HOME/private_keys/AuthKey_${KEY_ID}.p8"
+          echo "KEY_PATH=$HOME/private_keys/AuthKey_${KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      - name: Derleme numarası (her yükleme farklı olmalı)
+        working-directory: ios
+        run: |
+          BUILD=$((100 + ${{ github.run_number }}))
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" Info.plist
+          echo "Derleme numarası: $BUILD"
+
+      - name: CocoaPods önbelleği
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: pods-${{ hashFiles('ios/Podfile') }}
+
+      - name: CocoaPods (varsa)
+        working-directory: ios
+        run: |
+          [ -f Podfile ] && sed -i '' '/github.com\/CocoaPods\/Specs/d' Podfile   # dev git deposu yerine yalnız hızlı CDN
+          if [ -f Podfile ]; then
+            command -v pod >/dev/null || sudo gem install cocoapods -N
+            pod --version
+            pod install || pod install --repo-update
+          fi
+
+      # Derleme önbelleği: Unity her seferinde C++ kodunu yeniden üretir ama değişmeyen dosyalar aynıdır;
+      # ccache bunların derlenmiş hâlini saklar, sonraki derlemelerde yalnızca değişenler derlenir.
+      - name: Derleme önbelleği (ccache)
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
+      - name: ccache kur
+        run: |
+          mkdir -p "$HOME/ccbin"
+          if [ "$(uname -m)" = x86_64 ]; then   # Intel'de Homebrew ccache'i kaynaktan derliyor (çok yavaş): önbelleksiz devam
+            for t in clang clang++; do ln -sf "$(xcrun -f $t)" "$HOME/ccbin/$t"; done; exit 0
+          fi
+          brew install ccache > /dev/null
+          for t in clang clang++; do
+            printf '#!/bin/sh\nexec ccache "%s" "$@"\n' "$(xcrun -f $t)" > "$HOME/ccbin/$t"
+            chmod +x "$HOME/ccbin/$t"
+          done
+          {
+            echo "CCACHE_DIR=$HOME/.ccache"
+            echo "CCACHE_MAXSIZE=3G"
+            echo "CCACHE_DEPEND=true"
+            echo "CCACHE_FILECLONE=true"
+            echo "CCACHE_SLOPPINESS=clang_index_store,file_stat_matches,include_file_ctime,include_file_mtime,ivfsoverlay,pch_defines,modules,system_headers,time_macros"
+          } >> "$GITHUB_ENV"
+          ccache -z
+
+      # Arşiv imzasız alınır (geliştirme imzası kayıtlı iPhone ister); App Store dağıtım imzası
+      # bir sonraki adımda API anahtarıyla Apple'dan alınıp atılır.
+      - name: Arşivle
+        working-directory: ios
+        run: |
+          set -o pipefail
+          if [ -d Unity-iPhone.xcworkspace ]; then SRC=(-workspace Unity-iPhone.xcworkspace); else SRC=(-project Unity-iPhone.xcodeproj); fi
+          if ! xcodebuild "${SRC[@]}" -scheme Unity-iPhone -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/EquaScale.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Automatic \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            CC="$HOME/ccbin/clang" CXX="$HOME/ccbin/clang++" LD="$(xcrun -f clang)" LDPLUSPLUS="$(xcrun -f clang++)" \
+            COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            archive > "$RUNNER_TEMP/archive.log" 2>&1; then
+            echo "::group::Son 120 satır"; tail -n 120 "$RUNNER_TEMP/archive.log"; echo "::endgroup::"
+            echo "===== HATALAR ====="
+            grep -E "error:|error -|\*\* ARCHIVE FAILED|Signing|provisioning|No profiles|Code Signing" "$RUNNER_TEMP/archive.log" | sort -u | head -n 60
+            echo "===== BAĞLAYICI ====="
+            grep -E -A3 "Undefined symbol|ld: |referenced from|duplicate symbol|framework not found|library not found" "$RUNNER_TEMP/archive.log" | cut -c1-400 | head -n 80
+            exit 1
+          fi
+          tail -n 20 "$RUNNER_TEMP/archive.log"
+          echo "===== ccache ====="; ccache -s 2>/dev/null || true
+
+      - name: App Store Connect'e yükle
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><false/>
+          </dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/EquaScale.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER_ID"
+          echo "Yüklendi: birkaç dakika içinde App Store Connect → TestFlight'ta görünür."
